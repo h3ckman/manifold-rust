@@ -48,12 +48,14 @@ num-traits = "0.2"
 # src/robust/exact/backend.rs.
 dashu-int = { version = "0.5.1", default-features = false, features = ["std", "num-traits"] }
 dashu-ratio = { version = "0.5.1", default-features = false, features = ["std", "num-traits"] }
-# clipper2-rust is a `{ version, path }` dependency on the sibling checkout
-# next to this repo (github.com/larsbrubaker/clipper2-rust at ../clipper2-rust):
-# local builds and CI use the sibling sources, so a consumer that also takes
-# clipper2-rust by path (MatterCAD) builds one copy; `cargo publish` drops the
-# path and depends on the crates.io `version`.
-clipper2-rust = { version = "2.0.0", path = "../clipper2-rust" }
+# clipper2-rust comes from crates.io because consumers take manifold-rust as a
+# git dependency pinned by commit, and a git checkout has no clipper2-rust
+# checkout beside it for a `path` to reach, so cargo could not load the manifest.
+# 2.0.4 is the release this tree is tested against (published from
+# github.com/larsbrubaker/clipper2-rust at cd25572). A consumer that also
+# builds clipper2-rust from a local checkout (MatterCAD) keeps one copy with
+# `[patch.crates-io] clipper2-rust = { path = "..." }`.
+clipper2-rust = "2.0.4"
 # Fast, *deterministic* (unseeded) hasher for the robust engine's hot maps.
 # Only used at sites whose iteration order provably never reaches the output
 # (each swap documents the invariant); SipHash's per-probe cost dominated the

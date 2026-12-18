@@ -10,8 +10,8 @@
 # Only the `manifold-rust` package is published. The workspace's other members (the FFI
 # shared library and the wasm demo) are not crates.io packages.
 #
-# clipper2-rust is a `{ version, path }` dependency: publish a new clipper2-rust first and raise
-# the version requirement in Cargo.toml when manifold-rust needs its new APIs, then run this.
+# clipper2-rust is a crates.io dependency: publish a new clipper2-rust first and raise the
+# version requirement in Cargo.toml when manifold-rust needs its new APIs, then run this.
 name: publish
 
 on:
@@ -31,21 +31,13 @@ jobs:
         with:
           submodules: recursive
 
-      # cargo cannot load the manifest without the sibling at the path dependency's location
-      # (`cargo publish` then drops the path and depends on the crates.io version).
-      # actions/checkout only writes inside the workspace directory, hence a plain clone into
-      # its parent.
-      - name: Checkout clipper2-rust next to manifold-rust
-        run: git clone --depth 1 https://github.com/larsbrubaker/clipper2-rust.git ../clipper2-rust
-
       - uses: dtolnay/rust-toolchain@stable
 
       # A tree whose tests fail never reaches crates.io.
       - name: Run tests
         run: cargo test --release
 
-      # cargo publish verifies the packaged tarball by building it on its own, against the
-      # crates.io clipper2-rust, before uploading.
+      # cargo publish verifies the packaged tarball by building it on its own before uploading.
       - name: cargo publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
