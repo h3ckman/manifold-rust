@@ -211,6 +211,24 @@ fn test_rotate_uses_sind_cosd_like_cpp() {
     assert_eq!(bits(&c.to_polygons()), want(ROT30_C8));
 }
 
+/// A huge angle rotates exactly as its residue mod 360 does: 10^21 = 280 and
+/// 2^60 = 136 (mod 360). Before `sind` reduced its argument mod 360, the
+/// rotations by 10^21 panicked in debug on an `i64` overflow (garbage in
+/// release), and the one by 2^60 silently used `sind(2^60) = -0.0` (see
+/// `types::sind`).
+#[test]
+fn test_rotate_by_huge_angle_matches_its_residue() {
+    let r = CrossSection::square_vec2(Vec2::new(2.0, 1.0), false);
+    let two_60 = 2f64.powi(60);
+    for (huge, residue) in [(1e21, 280.0), (-1e21, -280.0), (two_60, 136.0)] {
+        assert_eq!(
+            bits(&r.rotate(huge).to_polygons()),
+            bits(&r.rotate(residue).to_polygons()),
+            "rotate({huge:e})"
+        );
+    }
+}
+
 /// C++ `Mirror` returns an empty section only when `la::length(ax) == 0`
 /// (which includes lengths that underflow); any other axis is normalized and
 /// reflected, with the winding reversed by the negative determinant.

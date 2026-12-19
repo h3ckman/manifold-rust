@@ -60,10 +60,45 @@ pub fn smoothstep(edge0: f64, edge1: f64, a: f64) -> f64 {
 /// mathematically equal but differs by ~1 ULP for reduced arguments in
 /// (45, 90), which breaks bit-exactness with the C++ reference (e.g. cylinder
 /// circle vertices).
+///
+/// The argument is first reduced with `x % 360.0` (Rust's f64 `%` is fmod,
+/// which is exact). Before that reduction the `i64` quotient below saturated
+/// from |x| ~ 8.3e20 on and the `quo += 1` fix-up then overflowed (a panic in
+/// debug, garbage in release). Below that, `quo * 90` is an even integer, so
+/// it stays exact up to 2^54, and the old code happened to stay exact until
+/// 2^54 - 16 (the first wrong value, found by checking every even x in the
+/// last 100000 below 2^54 plus a million random ones from 2^53 on). From
+/// 2^54 - 16 on, its results were wrong whenever `quo * 90` rounded, about
+/// half the time (494 of the first 1000 multiples of 4 from 2^54); for
+/// example `sind(2^60)` gave -0.0, not `sind(136)`. Such angles reach here
+/// through `Manifold::rotate`, `CrossSection::rotate` and the extrude twist.
+///
+/// Why the reduction is bit-identical for |x| < 2^53: there `quo * 90` is an
+/// exact integer (even, and under 2^54) and `x - quo * 90` is exact
+/// (Sterbenz, for |x| >= 360), so the code below already computed remquo's
+/// exact remainder r in [-45, 45]. `x % 360` is
+/// `x - 360k`, exact, whose quotient by 90 is the old one minus `4k`: the
+/// same parity, so the ties-to-even rule picks the same branch, and the same
+/// value mod 4, so the same quadrant, with the same r. For |x| < 360 the
+/// reduction is the identity. `%` keeps the sign of `x`, so the sign
+/// recursion below is unaffected.
+///
+/// Output change: that argument covers |x| < 2^53, so only |x| >= 2^53 can
+/// move (the conservative bound manifold-sharp should take); since the old
+/// code happened to stay exact until 2^54 - 16, outputs actually move only
+/// from there on, wherever the old `quo * 90` rounded, from wrong (or, from
+/// ~8.3e20, a panic or wrapped garbage) to the exact answer, the residue's,
+/// which is what the C++'s exact `std::remquo` gives. No pinned test value
+/// moved; `test_sind_cosd_output_unchanged_below_2_pow_53` pins sixteen
+/// ordinary angles to their pre-change bits and
+/// `test_sind_cosd_huge_angles_reduce_exactly` the new behaviour.
+/// manifold-sharp must mirror the `% 360` reduction here and the
+/// inexact-`x + 90` branch in [`cosd`].
 pub fn sind(x: f64) -> f64 {
     if !x.is_finite() {
         return f64::NAN;
     }
+    let x = x % 360.0;
     if x < 0.0 {
         return -sind(-x);
     }
@@ -97,9 +132,39 @@ pub fn sind(x: f64) -> f64 {
 }
 
 /// Cosine function where multiples of 90 degrees come out exact.
+///
+/// `sind(x + 90.0)`, as in C++, except where `x + 90.0` rounds for |x| >=
+/// 2^52. From 2^52 on every double is an integer, so `x + 90.0` is inexact
+/// for odd x in [2^53 - 90, 2^53) (`cosd(2^53 - 1)` gave cos 30 degrees, not
+/// cos 31) and for every x from 2^54 on, where 90 is no multiple of the
+/// spacing of doubles (it rounds back to `x` itself once that spacing passes
+/// 180). There the argument is reduced first: `x % 360.0` is an integer in
+/// (-360, 360) and adding 90 to it is exact.
+///
+/// Why this is bit-safe: below 2^52 it is exactly the pre-change expression.
+/// At or above 2^52, `y - x` is exact (Sterbenz: y and x are within a factor
+/// of two), so `y - x == 90.0` holds exactly when `x + 90.0` was exact, and
+/// the old expression is kept for every such x. The reduced path runs only
+/// where `x + 90.0` rounded, i.e. where the old answer was wrong. The
+/// reduction cannot simply come first for every x: for a non-integer |x| >=
+/// 360, `(x % 360.0) + 90.0` rounds differently from `x + 90.0`, which would
+/// move ordinary outputs by an ULP.
+///
+/// Output change: output moves only where the old `x + 90.0` or the old
+/// `sind` was inexact: for odd x in [2^53 - 90, 2^53); where `x + 90.0`
+/// lands at 2^54 - 16 or above and the old `quo * 90` rounded; and for every
+/// x from 2^54 on, where `x + 90.0` rounds. No pinned test value moved. See
+/// [`sind`] for the rest of the note; manifold-sharp must mirror this branch,
+/// condition included.
 #[inline]
 pub fn cosd(x: f64) -> f64 {
-    sind(x + 90.0)
+    let y = x + 90.0;
+    // 2^52: from here on every double is an integer and `y - x` is exact.
+    if x.abs() < 4503599627370496.0 || y - x == 90.0 {
+        sind(y)
+    } else {
+        sind(x % 360.0 + 90.0)
+    }
 }
 
 // ---------------------------------------------------------------------------
