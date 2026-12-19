@@ -44,6 +44,9 @@
 // The Rust mirror of `ExecutionContext::Impl*` is `Option<&CancelToken>`:
 // `None` is C++'s `nullptr` and costs nothing (no atomic is touched), `Some`
 // carries an `Arc<AtomicBool>` that any number of threads may share.
+// `CancelToken::from_flag` wraps a caller's own `Arc<AtomicBool>` (an app's
+// cancel flag, say) so that flag cancels the kernel directly; such a token
+// latches the first cancel it sees (see the invariant below).
 //
 // Where the checks live (mirroring the C++ sites named above):
 //   csg_tree.rs           `to_leaf_node` (per stack step), `simple_boolean`
@@ -70,6 +73,24 @@
 // not enough to check "often enough for good latency" — a missed *final* check
 // would report success for an operation the caller cancelled.
 //
+// It also needs a token's reads never to go from cancelled back to not:
+// some sites stop on one read and leave the `Cancelled` status to a later one
+// (`add_new_edge_verts` returns partial lists that the re-check in
+// boolean_result_assemble.rs discards; csg_tree.rs's empty-subtract branch
+// re-reads to pick `cancelled()` over `empty()`). A `new()` token's own flag
+// is never cleared, so it is sticky by itself. A `from_flag` token's flag
+// belongs to the caller, who may clear it, so the token copies the first
+// cancel it observes (or is given through `cancel()`) into a latch its clones
+// share, and reads the latch too.
+//
+// `Relaxed` is enough for that latch across threads: every parallel loop in
+// the kernel runs through the src/par.rs helpers, which are blocking rayon
+// calls (`collect`, `for_each`, `try_for_each_init`, `par_sort`). A worker
+// that observes the cancel stores the latch before its job ends, the call
+// returns only after every job has ended (rayon's join gives the
+// happens-before), and the re-read on the calling thread then sees the store,
+// since the latch only ever goes from false to true.
+//
 // Deviations from the C++, all in the "checks fewer places" direction, none
 // affecting the uncancelled result and none breaking the invariant above:
 //   - Progress reporting (donePhases/totalPhases/Progress) is not ported.
@@ -93,7 +114,11 @@ use std::sync::Arc;
 /// token handed to a worker thread can be cancelled from anywhere. Cancellation
 /// is **sticky**: there is no way to un-cancel a token, matching C++, where the
 /// flag is deliberately preserved across operation resets. Start a fresh token
-/// for work that should be allowed to complete.
+/// for work that should be allowed to complete. (A [`from_flag`] token keeps
+/// this even when the caller clears its flag, through a latch its clones
+/// share.)
+///
+/// [`from_flag`]: CancelToken::from_flag
 ///
 /// # Example
 /// ```
@@ -112,6 +137,12 @@ use std::sync::Arc;
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken {
     flag: Arc<AtomicBool>,
+    /// `from_flag` tokens only: set, for this token and its clones, by the
+    /// first cancel the token observes or is given, so the token stays
+    /// cancelled when the caller clears its flag. `None` for `new()` tokens,
+    /// whose own flag is never cleared, so their poll stays one load plus a
+    /// `None` check.
+    latch: Option<Arc<AtomicBool>>,
     /// Test builds only: polls left before the token cancels itself (see
     /// [`CancelToken::cancel_after_polls`]). Absent from every other build, so
     /// the public type and its poll cost are unchanged.
@@ -124,6 +155,50 @@ impl CancelToken {
     pub fn new() -> Self {
         Self {
             flag: Arc::new(AtomicBool::new(false)),
+            latch: None,
+            #[cfg(test)]
+            polls_left: None,
+        }
+    }
+
+    /// A token over the caller's own flag, so a cancel flag the caller already
+    /// has (an app-wide one, say) cancels the kernel without a second flag to
+    /// keep in step.
+    ///
+    /// The token reads and writes that flag: `is_cancelled()` loads it and
+    /// [`cancel`](Self::cancel) stores `true` into it, both `Relaxed`, as for
+    /// any token. Clones share it as usual.
+    ///
+    /// The token latches the first cancel it observes, or is given through
+    /// `cancel()`: from then on it and its clones stay cancelled even if the
+    /// caller stores `false` into the flag again, so the module's invariant
+    /// (a cancelled token never yields `NoError`) holds unchanged. Clearing
+    /// the flag affects only tokens that have not yet seen the cancel, so
+    /// the next job takes a fresh token over the cleared flag; keeping the
+    /// flag itself set or clear is the caller's business. A cancel set and
+    /// cleared between two checks of a token may go unseen by it.
+    ///
+    /// # Example
+    /// ```
+    /// use manifold_rust::cancel::CancelToken;
+    /// use manifold_rust::manifold::Manifold;
+    /// use manifold_rust::linalg::Vec3;
+    /// use manifold_rust::types::{Error, OpType};
+    /// use std::sync::atomic::{AtomicBool, Ordering};
+    /// use std::sync::Arc;
+    ///
+    /// let app_flag = Arc::new(AtomicBool::new(false));
+    /// let token = CancelToken::from_flag(Arc::clone(&app_flag));
+    /// app_flag.store(true, Ordering::Relaxed);
+    /// let a = Manifold::cube(Vec3::splat(1.0), true);
+    /// let b = Manifold::cube(Vec3::splat(1.0), true);
+    /// let result = a.boolean_with_token(&b, OpType::Add, Some(&token));
+    /// assert_eq!(result.status(), Error::Cancelled);
+    /// ```
+    pub fn from_flag(flag: Arc<AtomicBool>) -> Self {
+        Self {
+            flag,
+            latch: Some(Arc::new(AtomicBool::new(false))),
             #[cfg(test)]
             polls_left: None,
         }
@@ -147,8 +222,14 @@ impl CancelToken {
     /// `Relaxed` matches C++ `cancel.store(true, std::memory_order_relaxed)`:
     /// the flag is advisory and orders nothing else, and the readers only ever
     /// use the value to decide whether to stop early.
+    ///
+    /// A `from_flag` token also sets its latch, so this cancel holds even if
+    /// the caller clears its flag before any check reads it.
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::Relaxed);
+        if let Some(latch) = &self.latch {
+            latch.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Whether cancellation has been requested.
@@ -162,7 +243,15 @@ impl CancelToken {
                 self.cancel();
             }
         }
-        self.flag.load(Ordering::Relaxed)
+        if self.flag.load(Ordering::Relaxed) {
+            if let Some(latch) = &self.latch {
+                latch.store(true, Ordering::Relaxed);
+            }
+            return true;
+        }
+        self.latch
+            .as_ref()
+            .is_some_and(|latch| latch.load(Ordering::Relaxed))
     }
 }
 
