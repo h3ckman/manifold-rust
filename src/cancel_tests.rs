@@ -425,3 +425,180 @@ fn add_new_edge_verts_stops_at_a_cancelled_token() {
         );
     }
 }
+
+/// A caller's own flag, set before the boolean starts, cancels it through
+/// `CancelToken::from_flag`.
+#[test]
+fn from_flag_honours_a_callers_flag_set_before_the_operation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let flag = Arc::new(AtomicBool::new(false));
+    let token = CancelToken::from_flag(Arc::clone(&flag));
+    flag.store(true, Ordering::Relaxed);
+
+    let a = Manifold::cube(Vec3::splat(1.0), true);
+    let b = Manifold::sphere(0.6, 32);
+    let result = a.boolean_with_token(&b, OpType::Subtract, Some(&token));
+    assert_eq!(result.status(), Error::Cancelled);
+    assert!(result.is_empty(), "a cancelled result must be empty");
+}
+
+/// A caller's flag left false changes nothing: the result is the untokened
+/// one, bit for bit.
+#[test]
+fn from_flag_with_a_clear_flag_gives_the_untokened_result() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    let flag = Arc::new(AtomicBool::new(false));
+    let token = CancelToken::from_flag(Arc::clone(&flag));
+
+    let a = Manifold::cube(Vec3::splat(1.0), true);
+    let b = Manifold::sphere(0.6, 32);
+    let tokened = a.boolean_with_token(&b, OpType::Subtract, Some(&token));
+    let untokened = a.boolean_with_token(&b, OpType::Subtract, None);
+    assert_eq!(tokened.status(), Error::NoError);
+    let (mt, mu) = (tokened.get_mesh_gl(-1), untokened.get_mesh_gl(-1));
+    assert_eq!(mt.vert_properties, mu.vert_properties);
+    assert_eq!(mt.tri_verts, mu.tri_verts);
+}
+
+/// A `from_flag` token latches the first cancel it observes: the caller
+/// clearing its flag afterwards must not un-cancel the token, or a clone made
+/// before the clear. Kernel sites such as `add_new_edge_verts` stop on one
+/// read and rely on a later read to report `Cancelled`; a cleared flag
+/// between the two would let partial geometry escape as `NoError`.
+#[test]
+fn from_flag_token_latches_a_cancel_it_has_observed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let flag = Arc::new(AtomicBool::new(false));
+    let token = CancelToken::from_flag(Arc::clone(&flag));
+    let clone = token.clone();
+    assert!(!token.is_cancelled());
+
+    flag.store(true, Ordering::Relaxed);
+    assert!(token.is_cancelled());
+    flag.store(false, Ordering::Relaxed);
+    assert!(
+        token.is_cancelled(),
+        "the token un-cancelled when the caller cleared its flag"
+    );
+    assert!(
+        clone.is_cancelled(),
+        "a clone made before the clear must share the latch"
+    );
+}
+
+/// `cancel()` on a `from_flag` token writes the caller's flag and latches
+/// the token, so the token stays cancelled even when the caller clears its
+/// flag before any check runs. Clearing the flag is how the caller readies it
+/// for the next job, which takes a fresh token over the same flag.
+#[test]
+fn from_flag_cancel_writes_the_callers_flag_and_a_fresh_token_runs_after_a_clear() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let flag = Arc::new(AtomicBool::new(false));
+    let token = CancelToken::from_flag(Arc::clone(&flag));
+
+    token.cancel();
+    assert!(
+        flag.load(Ordering::Relaxed),
+        "cancel() must write the caller's flag"
+    );
+    // Cleared before the token was ever checked: the explicit cancel holds.
+    flag.store(false, Ordering::Relaxed);
+    assert!(token.is_cancelled());
+
+    let a = Manifold::cube(Vec3::splat(1.0), true);
+    let b = Manifold::cube(Vec3::splat(1.0), true).translate(Vec3::new(0.5, 0.0, 0.0));
+    assert_eq!(
+        a.boolean_with_token(&b, OpType::Add, Some(&token)).status(),
+        Error::Cancelled
+    );
+
+    // The flag is still clear, yet the old token stays cancelled...
+    assert!(!flag.load(Ordering::Relaxed));
+    assert_eq!(
+        a.boolean_with_token(&b, OpType::Add, Some(&token)).status(),
+        Error::Cancelled
+    );
+    // ...and a new token over the same, now clear, flag runs to completion.
+    let fresh = CancelToken::from_flag(Arc::clone(&flag));
+    assert_eq!(
+        a.boolean_with_token(&b, OpType::Add, Some(&fresh)).status(),
+        Error::NoError
+    );
+    assert!(!fresh.is_cancelled());
+}
+
+/// The caller's flag, stored from another thread while a boolean runs,
+/// stops it. Made deterministic the same way as
+/// `cancel_from_another_thread_interrupts_a_boolean_in_flight`: the robust
+/// engine parks inside its first progress report until this thread has set
+/// the flag, so the store lands mid-operation on every machine, and the
+/// boolean then reports fewer phases than a full run.
+#[test]
+fn from_flag_set_from_another_thread_interrupts_a_boolean_in_flight() {
+    use crate::progress::{Phase, ProgressReporter};
+    use crate::types::BooleanEngine;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    let a = Manifold::sphere(1.0, 32);
+    let b = Manifold::sphere(1.0, 32).translate(Vec3::new(0.5, 0.0, 0.0));
+    let run = |token: Option<&CancelToken>, hook: Option<Box<dyn Fn() + Send + Sync>>| {
+        let phases = Arc::new(Mutex::new(Vec::<Phase>::new()));
+        let sink = Arc::clone(&phases);
+        let reporter = ProgressReporter::new(move |phase, _| {
+            let first = {
+                let mut seen = sink.lock().expect("phase list poisoned");
+                let first = seen.is_empty();
+                if first || seen.last() != Some(&phase) {
+                    seen.push(phase);
+                }
+                first
+            };
+            if let (true, Some(hook)) = (first, &hook) {
+                hook();
+            }
+        });
+        let result = a.boolean_with_engine_and_progress(
+            &b,
+            OpType::Add,
+            BooleanEngine::Robust,
+            token,
+            Some(&reporter),
+        );
+        let seen = phases.lock().expect("phase list poisoned").clone();
+        (seen, result)
+    };
+    let (full_run, baseline) = run(None, None);
+    assert_eq!(baseline.status(), Error::NoError);
+    assert!(full_run.len() > 1, "no later work to skip: {full_run:?}");
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let token = CancelToken::from_flag(Arc::clone(&flag));
+    let inside_the_kernel = Arc::new(Barrier::new(2));
+    let flag_set = Arc::new(Barrier::new(2));
+    let (cancelled_run, cancelled) = std::thread::scope(|s| {
+        let (inside, set) = (Arc::clone(&inside_the_kernel), Arc::clone(&flag_set));
+        let worker = s.spawn(move || {
+            let hook: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+                inside.wait();
+                set.wait();
+            });
+            run(Some(&token), Some(hook))
+        });
+        inside_the_kernel.wait();
+        flag.store(true, Ordering::Relaxed);
+        flag_set.wait();
+        worker.join().expect("worker panicked")
+    });
+
+    assert_eq!(cancelled.status(), Error::Cancelled);
+    assert!(cancelled.is_empty(), "a cancelled result must be empty");
+    assert!(
+        cancelled_run.len() < full_run.len(),
+        "the boolean went on to report {cancelled_run:?}, every phase of {full_run:?}"
+    );
+}
